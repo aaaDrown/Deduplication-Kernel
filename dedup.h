@@ -1,0 +1,38 @@
+#ifndef _DEMO_H_
+#define _DEMO_H_
+
+#include <linux/ioctl.h>
+
+/*Macros to help debuging*/
+#undef PDEBUG
+#ifdef DEMO_DEBUG
+    #ifdef __KERNEL__
+        #define PDEBUG(fmt, args...) printk(KERN_DEBUG "DEMO:" fmt,## args)
+    #else
+        #define PDEBUG(fmt, args...) fprintf(stderr, fmt, ## args)
+    #endif
+#else
+#define PDEBUG(fmt, args...)
+#endif
+
+#define DEMO_MAJOR 224
+#define DEMO_MINOR 0
+#define CMD_START_USERFAULT _IOW('L', 1, unsigned long)
+#define CMD_CHECK_NVDRIVER _IOW('L', 2, unsigned long)
+#define CMD_FREE_ADDR _IOW('L', 3, unsigned long)
+
+struct demo_dev {
+    struct cdev cdev;
+};
+
+struct fault_info {
+    unsigned long fault_addr;
+    pid_t pid;
+};
+
+ssize_t demo_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos);
+ssize_t demo_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos);
+loff_t demo_llseek(struct file *filp, loff_t off, int whence);
+long demo_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
+
+#endif

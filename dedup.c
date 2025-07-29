@@ -1,0 +1,353 @@
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/fs.h>
+#include <linux/fdtable.h>
+#include <linux/errno.h>
+#include <linux/types.h>
+#include <linux/fcntl.h>
+#include <linux/cdev.h>
+#include <linux/version.h>
+#include <linux/vmalloc.h>
+#include <linux/ctype.h>
+#include <linux/pagemap.h>
+#include <linux/slab.h>
+#include "dedup.h"
+#include "nvidia-uvm/uvm_forward_decl.h"
+#include "nvidia-uvm/uvm_va_space.h"
+#include "nvidia-uvm/uvm_hal.h"
+#include "nvidia-uvm/uvm_user_channel.h"
+#include "linux/wait.h"
+
+MODULE_AUTHOR("Sunny");
+MODULE_LICENSE("Dual BSD/GPL");
+
+#define MATCH_NV_VERSION 525
+#define DEDUP_PAGE_MASK (~((1UL << 21) - 1)) 
+
+struct demo_dev *demo_devices;
+
+void (*ori_parse_entry)(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) = NULL;
+
+struct orion_gpu_info {
+    uvm_fault_buffer_hal_t *fault_buffer_hal;
+    int open_cnt;
+} g_gpu_info;
+
+DEFINE_SPINLOCK(fault_lock);
+
+static LIST_HEAD(wait_list);
+
+struct waitThread {
+    struct list_head list;
+    uvm_va_space_t *va_space;
+    int devId;
+    volatile unsigned long fault_addr;
+    unsigned long last_fault_addr;
+    unsigned long last_page;
+    wait_queue_head_t wait_queue;
+    wait_queue_head_t complete_queue;
+    spinlock_t lock;
+};
+
+int demo_open(struct inode *inode, struct file *filp)
+{
+    struct waitThread *waitThread = (struct waitThread *)kmalloc(sizeof(struct waitThread), GFP_KERNEL);
+
+    init_waitqueue_head(&waitThread->wait_queue);
+    waitThread->fault_addr = 0;
+    waitThread->last_fault_addr = 0;
+    waitThread->last_page = 0;
+    spin_lock_init(&waitThread->lock);
+    INIT_LIST_HEAD(&waitThread->list);
+    waitThread->devId = -1;
+    filp->private_data = waitThread;
+    printk("demo_open successfully, filp:%lx private:%lx\n", (unsigned long)filp, (unsigned long)filp->private_data);
+    return 0;
+}
+
+int demo_release(struct inode *inode, struct file *filp)
+{
+    int dev_id = -1;
+
+    if (filp && filp->private_data) {
+        struct waitThread *wtThread = (struct waitThread *)filp->private_data;
+        wtThread->fault_addr = 0;
+        dev_id = wtThread->devId;
+    }
+
+    spin_lock(&fault_lock);
+    if (dev_id >= 0) {
+        g_gpu_info.open_cnt--;
+        if (g_gpu_info.open_cnt == 0 && g_gpu_info.fault_buffer_hal) {
+            g_gpu_info.fault_buffer_hal->parse_entry = ori_parse_entry;
+            g_gpu_info.fault_buffer_hal = NULL;
+        }
+    }
+
+    if (filp && filp->private_data) {
+        struct waitThread *wtThread = (struct waitThread *)filp->private_data;
+        list_del(&wtThread->list);
+        kfree((void *)filp->private_data);
+        filp->private_data = NULL;
+    }
+    spin_unlock(&fault_lock);
+    printk("demo_release, filp:%lx, private:%lx\n", (unsigned long)filp, (unsigned long)filp->private_data);
+    return 0;
+}
+
+ssize_t demo_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
+{
+    struct fault_info info = {0};
+    struct waitThread *wThread = (struct waitThread *)filp->private_data;
+    
+    wait_event_interruptible_timeout(wThread->wait_queue, 
+                                    wThread->fault_addr, 
+                                    msecs_to_jiffies(3000));
+    
+    if (wThread->fault_addr) {
+        info.fault_addr = wThread->fault_addr;
+        info.pid = current->pid;
+        
+        if (count < sizeof(info)) return -EINVAL;
+        printk("demo_read: info.fault_addr=%lx  info.pid=%d\n", info.fault_addr, info.pid);
+        
+        if (copy_to_user(buf, &info, sizeof(info))) {
+            return -EFAULT;
+        }
+        
+        return sizeof(info); 
+    }
+    return 0; 
+}
+
+ssize_t demo_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos)
+{
+    ssize_t retval = -ENOMEM;
+    struct waitThread *wThread = (struct waitThread *)filp->private_data;
+    wThread->fault_addr = 0;
+    retval = 0;
+
+    return retval;
+}
+
+void my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) {
+    struct waitThread *wtThread;
+    int wake_done = 0;
+    struct uvm_gpu_va_space_struct *gpu_va_space;
+    unsigned long start_jiffies = 0;
+
+    ori_parse_entry(parent_gpu, index, buffer_entry);
+    spin_lock(&fault_lock);
+    list_for_each_entry(wtThread, &wait_list, list) {
+        struct uvm_user_channel_struct *user_channel;
+        gpu_va_space = wtThread->va_space->gpu_va_spaces[uvm_id_gpu_index(parent_gpu->id)];
+        if (gpu_va_space == NULL || uvm_gpu_va_space_state(gpu_va_space) != UVM_GPU_VA_SPACE_STATE_ACTIVE || atomic_read(&gpu_va_space->va_space->user_channels_stopped)) {
+            continue;
+        }
+        uvm_va_space_down_read(wtThread->va_space);
+        list_for_each_entry_reverse(user_channel, &gpu_va_space->registered_channels, list_node) {
+            if (user_channel->instance_ptr.addr.address == buffer_entry->instance_ptr.address) {
+                // 计算当前错误的2MB页起始地址
+                unsigned long current_page = buffer_entry->fault_address & DEDUP_PAGE_MASK;
+                
+                // 检查是否与上一次上报的2MB页相同
+                if (current_page == wtThread->last_page) {
+                    uvm_va_space_up_read(wtThread->va_space);
+                    goto out;  // 跳过同一个2MB页内的重复错误
+                }
+                
+                start_jiffies = jiffies;
+                while (wtThread->fault_addr != 0) {
+                    if (jiffies_to_msecs(jiffies - start_jiffies) > 5000) {
+                        printk("WARNING: demo_dev handle fault timeout, addr: %lx\n", wtThread->fault_addr);
+                        uvm_va_space_up_read(wtThread->va_space);
+                        goto out;
+                    }
+                    usleep_range(10, 100);
+                }
+                
+                wtThread->fault_addr = buffer_entry->fault_address;
+                wtThread->last_page = current_page;  // 记录新的2MB页
+                wake_done = 1;
+                uvm_va_space_up_read(wtThread->va_space);
+                spin_unlock(&fault_lock);
+                wake_up_interruptible(&wtThread->wait_queue);
+                goto wake_done;
+            }
+        }
+        uvm_va_space_up_read(wtThread->va_space);
+    }
+    if (!wake_done) {
+        printk("WARNING: demo_dev cannot find gpu, addr: 0x%lx\n", wtThread->fault_addr);
+        goto out;
+    }
+
+wake_done:
+    start_jiffies = jiffies;
+    while(1) {
+        if (wtThread->fault_addr == 0) {
+            break;
+        }
+        if (jiffies_to_msecs(jiffies - start_jiffies) > 5000) {
+            printk("WARNING: demo_dev handle fault timeout, addr: 0x%lx\n", wtThread->fault_addr);
+            break;
+        }
+        usleep_range(10, 100);
+    }
+    return;
+
+out:
+    spin_unlock(&fault_lock);
+    return;
+}
+
+int register_handler(unsigned long uptr, unsigned long arg, void *wtThread_ptr) {
+    int j;
+    uvm_gpu_t *tmp_gpu;
+    uvm_parent_gpu_t *parent_gpu = NULL;
+    uvm_va_space_t *va_space = NULL;
+    struct waitThread *wtThread = (struct waitThread *)wtThread_ptr;
+    int ret = 0;
+    int gpu_id = 0;
+
+    va_space = (uvm_va_space_t *)uptr;
+    for (j = 0; j < UVM_ID_MAX_GPUS; j++) {
+        tmp_gpu = va_space->registered_gpus_table[j];
+        if (!tmp_gpu) continue;
+        if (*(unsigned long *)&tmp_gpu->parent->uuid != arg)
+            continue;
+
+        spin_lock(&fault_lock);
+        parent_gpu = tmp_gpu->parent;
+        gpu_id = uvm_id_gpu_index(parent_gpu->id);
+        g_gpu_info.open_cnt++;
+
+        if (g_gpu_info.fault_buffer_hal != NULL && g_gpu_info.fault_buffer_hal != parent_gpu->fault_buffer_hal) {
+            printk("ERROR, in register_handler, hal is bad value");
+            spin_unlock(&fault_lock);
+            ret = -EFAULT;
+            goto out;
+        } else if (g_gpu_info.fault_buffer_hal == NULL) {
+            g_gpu_info.fault_buffer_hal = parent_gpu->fault_buffer_hal;
+        }
+
+        if (parent_gpu->fault_buffer_hal->parse_entry != my_parse_entry) {
+            ori_parse_entry = parent_gpu->fault_buffer_hal->parse_entry;
+            parent_gpu->fault_buffer_hal->parse_entry = my_parse_entry;
+        }
+
+        wtThread->va_space = va_space;
+        wtThread->devId = gpu_id;
+        list_add_tail(&wtThread->list, &wait_list);
+        spin_unlock(&fault_lock);
+        printk("dedup:register handler success\n");
+        break;
+    }
+out:
+    return ret;
+}
+
+int check_get_file_private(const char *devname, unsigned long arg, struct file *filp) {
+    int i = 0;
+    struct file *tmp_filp = NULL;
+    struct files_struct *files = NULL;
+    int ret = 0;
+
+    files = current->files;
+    spin_lock(&files->file_lock);
+
+    for (i = 0; i < NR_OPEN_DEFAULT; i++) {
+        tmp_filp = fcheck_files(files, i);
+
+        if (tmp_filp && tmp_filp->f_path.dentry && tmp_filp->f_path.dentry->d_iname) {
+            if (!strcmp(tmp_filp->f_path.dentry->d_iname, devname)) {
+                unsigned long uptr = atomic_long_read_acquire((atomic_long_t *)&(tmp_filp->private_data));
+                ret = register_handler(uptr, arg, filp->private_data);
+                break;
+            }
+        }
+    }
+
+    spin_unlock(&files->file_lock);
+    return ret;
+}
+
+long demo_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
+    if (cmd == CMD_START_USERFAULT) {
+        int ret = check_get_file_private("nvidia-uvm", arg, filp);
+        return ret;
+    } else if (cmd == CMD_CHECK_NVDRIVER) {
+        if (arg != MATCH_NV_VERSION) {
+            printk("ERROR: mismatched nvidia driver version: %lu, expected: %d\n", arg, MATCH_NV_VERSION);
+            return -EFAULT;
+        }
+        return 0;
+    } else if (cmd == CMD_FREE_ADDR) {
+        struct waitThread *wtThread = (struct waitThread *)filp->private_data;
+        if (wtThread == NULL)
+            return 0;
+        spin_lock(&fault_lock);
+        if (arg == wtThread->last_fault_addr)
+            wtThread->last_fault_addr = 0;
+        spin_unlock(&fault_lock);
+        return 0;
+    }
+    printk("demo_ioctl error\n");
+    return -EFAULT;
+}
+
+struct file_operations demo_fops = {
+    .owner = THIS_MODULE,
+    .read = demo_read,
+    .write = demo_write,
+    .unlocked_ioctl = demo_ioctl,
+    .open = demo_open,
+    .release = demo_release
+};
+
+void demo_cleanup_module(void)
+{
+    dev_t devno = MKDEV(DEMO_MAJOR, DEMO_MINOR);
+
+    if (demo_devices) {
+        cdev_del(&demo_devices->cdev);
+        kfree(demo_devices);
+    }
+    unregister_chrdev_region(devno, 1);
+}
+
+int demo_init_module(void)
+{
+    int result;
+    dev_t dev = 0;
+
+    dev = MKDEV(DEMO_MAJOR, DEMO_MINOR);
+    result = register_chrdev_region(dev, 1, "dedup_dev");
+    if (result < 0) {
+        printk(KERN_WARNING "DEMO: can't get major %d\n", DEMO_MAJOR);
+        return result;
+    }
+    demo_devices = kmalloc(sizeof(struct demo_dev), GFP_KERNEL);
+    if (!demo_devices) {
+        result = -ENOMEM;
+        goto fail;
+    }
+    memset(demo_devices, 0, sizeof(struct demo_dev));
+    cdev_init(&demo_devices->cdev, &demo_fops);
+    demo_devices->cdev.owner = THIS_MODULE;
+    demo_devices->cdev.ops = &demo_fops; //将创建的字符设备与file_operations中各函数操作连接起来
+
+    result = cdev_add(&demo_devices->cdev, dev, 1);
+    memset(&g_gpu_info, 0, sizeof(struct orion_gpu_info));
+    if (result) {
+        printk(KERN_NOTICE "error %d adding dedup dev\n", result);
+        goto fail;
+    }
+    return 0;
+fail:
+    demo_cleanup_module();
+    return result;
+}
+
+module_init(demo_init_module);
+module_exit(demo_cleanup_module);
