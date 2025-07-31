@@ -28,6 +28,7 @@ struct demo_dev {
 struct fault_info {
     unsigned long fault_addr;
     pid_t pid;
+    int fault_type;
 };
 
 ssize_t demo_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos);

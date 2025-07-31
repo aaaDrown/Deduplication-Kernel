@@ -1,3 +1,5 @@
 .dedup.o.cmd
 dedup.o.ur-safe
 dedup.o
+.vscode/
+tmp.txt

@@ -44,6 +44,7 @@ struct waitThread {
     volatile unsigned long fault_addr;
     unsigned long last_fault_addr;
     unsigned long last_page;
+    int fault_type;
     wait_queue_head_t wait_queue;
     wait_queue_head_t complete_queue;
     spinlock_t lock;
@@ -106,7 +107,8 @@ ssize_t demo_read(struct file *filp, char __user *buf, size_t count, loff_t *f_p
     
     if (wThread->fault_addr) {
         info.fault_addr = wThread->fault_addr;
-        info.pid = current->pid;
+        info.pid = current->tgid;
+        info.fault_type = wThread->fault_type;
         
         if (count < sizeof(info)) return -EINVAL;
         printk("demo_read: info.fault_addr=%lx  info.pid=%d\n", info.fault_addr, info.pid);
@@ -144,30 +146,32 @@ void my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_
         if (gpu_va_space == NULL || uvm_gpu_va_space_state(gpu_va_space) != UVM_GPU_VA_SPACE_STATE_ACTIVE || atomic_read(&gpu_va_space->va_space->user_channels_stopped)) {
             continue;
         }
+        // printk("wtThread->pid=%d  current->tgid=%d  current->pid=%d\n", wtThread->pid, current->tgid, current->pid);
+
         uvm_va_space_down_read(wtThread->va_space);
         list_for_each_entry_reverse(user_channel, &gpu_va_space->registered_channels, list_node) {
+            // 通过计算流地址实现进程隔离
             if (user_channel->instance_ptr.addr.address == buffer_entry->instance_ptr.address) {
-                // 计算当前错误的2MB页起始地址
                 unsigned long current_page = buffer_entry->fault_address & DEDUP_PAGE_MASK;
                 
-                // 检查是否与上一次上报的2MB页相同
+                //4KB上报去重
                 if (current_page == wtThread->last_page) {
                     uvm_va_space_up_read(wtThread->va_space);
-                    goto out;  // 跳过同一个2MB页内的重复错误
+                    goto out;  
                 }
                 
                 start_jiffies = jiffies;
                 while (wtThread->fault_addr != 0) {
                     if (jiffies_to_msecs(jiffies - start_jiffies) > 5000) {
-                        printk("WARNING: demo_dev handle fault timeout, addr: %lx\n", wtThread->fault_addr);
+                        printk("WARNING: dedup_dev handle fault timeout, addr: %lx\n", wtThread->fault_addr);
                         uvm_va_space_up_read(wtThread->va_space);
                         goto out;
                     }
                     usleep_range(10, 100);
                 }
-                
                 wtThread->fault_addr = buffer_entry->fault_address;
-                wtThread->last_page = current_page;  // 记录新的2MB页
+                wtThread->fault_type = buffer_entry->fault_type;
+                wtThread->last_page = current_page;  
                 wake_done = 1;
                 uvm_va_space_up_read(wtThread->va_space);
                 spin_unlock(&fault_lock);
@@ -324,7 +328,7 @@ int demo_init_module(void)
     dev = MKDEV(DEMO_MAJOR, DEMO_MINOR);
     result = register_chrdev_region(dev, 1, "dedup_dev");
     if (result < 0) {
-        printk(KERN_WARNING "DEMO: can't get major %d\n", DEMO_MAJOR);
+        printk(KERN_WARNING "dedup: can't get major %d\n", DEMO_MAJOR);
         return result;
     }
     demo_devices = kmalloc(sizeof(struct demo_dev), GFP_KERNEL);
