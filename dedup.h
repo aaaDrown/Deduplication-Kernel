@@ -21,7 +21,7 @@
 #define CMD_CHECK_NVDRIVER _IOW('L', 2, unsigned long)
 #define CMD_FREE_ADDR _IOW('L', 3, unsigned long)
 
-struct demo_dev {
+struct dedup_dev {
     struct cdev cdev;
 };
 
@@ -31,9 +31,8 @@ struct fault_info {
     int fault_type;
 };
 
-ssize_t demo_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos);
-ssize_t demo_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos);
-loff_t demo_llseek(struct file *filp, loff_t off, int whence);
-long demo_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
+ssize_t dedup_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos);
+ssize_t dedup_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos);
+long dedup_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
 
 #endif

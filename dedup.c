@@ -24,7 +24,7 @@ MODULE_LICENSE("Dual BSD/GPL");
 #define MATCH_NV_VERSION 525
 #define DEDUP_PAGE_MASK (~((1UL << 21) - 1)) 
 
-struct demo_dev *demo_devices;
+struct dedup_dev *demo_devices;
 
 void (*ori_parse_entry)(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) = NULL;
 
@@ -50,7 +50,7 @@ struct waitThread {
     spinlock_t lock;
 };
 
-int demo_open(struct inode *inode, struct file *filp)
+int dedup_open(struct inode *inode, struct file *filp)
 {
     struct waitThread *waitThread = (struct waitThread *)kmalloc(sizeof(struct waitThread), GFP_KERNEL);
 
@@ -66,7 +66,7 @@ int demo_open(struct inode *inode, struct file *filp)
     return 0;
 }
 
-int demo_release(struct inode *inode, struct file *filp)
+int dedup_release(struct inode *inode, struct file *filp)
 {
     int dev_id = -1;
 
@@ -96,7 +96,7 @@ int demo_release(struct inode *inode, struct file *filp)
     return 0;
 }
 
-ssize_t demo_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
+ssize_t dedup_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
 {
     struct fault_info info = {0};
     struct waitThread *wThread = (struct waitThread *)filp->private_data;
@@ -122,7 +122,7 @@ ssize_t demo_read(struct file *filp, char __user *buf, size_t count, loff_t *f_p
     return 0; 
 }
 
-ssize_t demo_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos)
+ssize_t dedup_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos)
 {
     ssize_t retval = -ENOMEM;
     struct waitThread *wThread = (struct waitThread *)filp->private_data;
@@ -182,7 +182,7 @@ void my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_
         uvm_va_space_up_read(wtThread->va_space);
     }
     if (!wake_done) {
-        printk("WARNING: demo_dev cannot find gpu, addr: 0x%lx\n", wtThread->fault_addr);
+        printk("WARNING: dedup_dev cannot find gpu, addr: 0x%lx\n", wtThread->fault_addr);
         goto out;
     }
 
@@ -193,7 +193,7 @@ wake_done:
             break;
         }
         if (jiffies_to_msecs(jiffies - start_jiffies) > 5000) {
-            printk("WARNING: demo_dev handle fault timeout, addr: 0x%lx\n", wtThread->fault_addr);
+            printk("WARNING: dedup_dev handle fault timeout, addr: 0x%lx\n", wtThread->fault_addr);
             break;
         }
         usleep_range(10, 100);
@@ -276,7 +276,7 @@ int check_get_file_private(const char *devname, unsigned long arg, struct file *
     return ret;
 }
 
-long demo_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
+long dedup_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
     if (cmd == CMD_START_USERFAULT) {
         int ret = check_get_file_private("nvidia-uvm", arg, filp);
         return ret;
@@ -296,20 +296,20 @@ long demo_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
         spin_unlock(&fault_lock);
         return 0;
     }
-    printk("demo_ioctl error\n");
+    printk("dedup_ioctl error\n");
     return -EFAULT;
 }
 
 struct file_operations demo_fops = {
     .owner = THIS_MODULE,
-    .read = demo_read,
-    .write = demo_write,
-    .unlocked_ioctl = demo_ioctl,
-    .open = demo_open,
-    .release = demo_release
+    .read = dedup_read,
+    .write = dedup_write,
+    .unlocked_ioctl = dedup_ioctl,
+    .open = dedup_open,
+    .release = dedup_release
 };
 
-void demo_cleanup_module(void)
+void dedup_cleanup_module(void)
 {
     dev_t devno = MKDEV(DEMO_MAJOR, DEMO_MINOR);
 
@@ -320,7 +320,7 @@ void demo_cleanup_module(void)
     unregister_chrdev_region(devno, 1);
 }
 
-int demo_init_module(void)
+int dedup_init_module(void)
 {
     int result;
     dev_t dev = 0;
@@ -331,12 +331,12 @@ int demo_init_module(void)
         printk(KERN_WARNING "dedup: can't get major %d\n", DEMO_MAJOR);
         return result;
     }
-    demo_devices = kmalloc(sizeof(struct demo_dev), GFP_KERNEL);
+    demo_devices = kmalloc(sizeof(struct dedup_dev), GFP_KERNEL);
     if (!demo_devices) {
         result = -ENOMEM;
         goto fail;
     }
-    memset(demo_devices, 0, sizeof(struct demo_dev));
+    memset(demo_devices, 0, sizeof(struct dedup_dev));
     cdev_init(&demo_devices->cdev, &demo_fops);
     demo_devices->cdev.owner = THIS_MODULE;
     demo_devices->cdev.ops = &demo_fops; //将创建的字符设备与file_operations中各函数操作连接起来
@@ -349,9 +349,9 @@ int demo_init_module(void)
     }
     return 0;
 fail:
-    demo_cleanup_module();
+    dedup_cleanup_module();
     return result;
 }
 
-module_init(demo_init_module);
-module_exit(demo_cleanup_module);
+module_init(dedup_init_module);
+module_exit(dedup_cleanup_module);
