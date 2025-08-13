@@ -55,8 +55,10 @@ int dedup_open(struct inode *inode, struct file *filp)
     //TODO 多进程的情况下解决冲突问题
     int i;
     dedup_cur = 0;
-    for(i = 0; i < BUFFER_SIZE; i++) 
+    for(i = 0; i < BUFFER_SIZE; i++) {
         dedup_page[i] = 0;
+        dedup_flag[i] = false;
+    } 
     struct waitThread *waitThread = (struct waitThread *)kmalloc(sizeof(struct waitThread), GFP_KERNEL);
 
     init_waitqueue_head(&waitThread->wait_queue);
@@ -164,7 +166,7 @@ void my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_
                 //4KB上报去重
                 if (current_page == wtThread->last_page) {
                     uvm_va_space_up_read(wtThread->va_space);
-                    usleep_range(1000, 2000); 
+                    usleep_range(10, 100); 
                     // printk("gsh2 handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
                     goto out;  
                 }
@@ -182,14 +184,24 @@ void my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_
                 int i;
                 for(i = 0; i < dedup_cur; i++) {
                     if(dedup_page[i] == current_page) {
-                        uvm_va_space_up_read(wtThread->va_space);
-                        goto out;
+                        if (dedup_flag[i] == true) {
+                            uvm_va_space_up_read(wtThread->va_space);
+                            goto out;
+                        } else {
+                            dedup_flag[i] = true;
+                            break;
+                        }
                     }
                 }
                 wtThread->fault_addr = buffer_entry->fault_address;
                 wtThread->fault_type = buffer_entry->fault_type;
-                wtThread->last_page = current_page;  
-                dedup_page[dedup_cur++] = current_page;
+                wtThread->last_page = current_page; 
+                // 理论上不会出现这个情况 
+                // if (i == dedup_cur) {
+                //     printk("gsh in \n");
+                //     dedup_page[dedup_cur++] = current_page;
+                //     dedup_flag[i] = true;
+                // }
                 wake_done = 1;
                 uvm_va_space_up_read(wtThread->va_space);
                 spin_unlock(&fault_lock);
@@ -294,6 +306,17 @@ int check_get_file_private(const char *devname, unsigned long arg, struct file *
     return ret;
 }
 
+void update_pagefault(unsigned long fault_addr) {
+    int i;
+    for(i = 0; i < dedup_cur; i++) {
+        if(dedup_page[i] == fault_addr) {
+            dedup_flag[i] = false;
+            return;
+        }
+    }
+    dedup_page[dedup_cur++] = fault_addr;
+}
+
 long dedup_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
     if (cmd == CMD_START_USERFAULT) {
         int ret = check_get_file_private("nvidia-uvm", arg, filp);
@@ -312,6 +335,9 @@ long dedup_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
         if (arg == wtThread->last_fault_addr)
             wtThread->last_fault_addr = 0;
         spin_unlock(&fault_lock);
+        return 0;
+    } else if (cmd == CMD_UPDATE_PAGEFAULT) {
+        update_pagefault(arg);
         return 0;
     }
     printk("dedup_ioctl error\n");
