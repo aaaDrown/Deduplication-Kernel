@@ -15,12 +15,15 @@
 #define PDEBUG(fmt, args...)
 #endif
 
+#define BUFFER_SIZE 1024
 #define DEMO_MAJOR 224
 #define DEMO_MINOR 0
 #define CMD_START_USERFAULT _IOW('L', 1, unsigned long)
 #define CMD_CHECK_NVDRIVER _IOW('L', 2, unsigned long)
 #define CMD_FREE_ADDR _IOW('L', 3, unsigned long)
 
+unsigned long dedup_page[BUFFER_SIZE];
+int dedup_cur;
 struct dedup_dev {
     struct cdev cdev;
 };
