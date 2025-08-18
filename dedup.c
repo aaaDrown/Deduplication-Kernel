@@ -42,22 +42,26 @@ struct waitThread {
     uvm_va_space_t *va_space;
     int devId;
     volatile unsigned long fault_addr;
-    unsigned long last_fault_addr;
-    unsigned long last_page;
-    int fault_type;
     wait_queue_head_t wait_queue;
     wait_queue_head_t complete_queue;
     spinlock_t lock;
+
+    unsigned long last_fault_addr;
+    unsigned long last_page;
+    int fault_type;
+    int pid_idx;
 };
 
 int dedup_open(struct inode *inode, struct file *filp)
 {
     //TODO 多进程的情况下解决冲突问题
     int i;
-    dedup_cur = 0;
+    int pid = current->tgid;
+    pids[pid_cur] = pid;
+    dedup_cur[pid_cur] = 0;
     for(i = 0; i < BUFFER_SIZE; i++) {
-        dedup_page[i] = 0;
-        dedup_flag[i] = false;
+        dedup_page[pid_cur][i] = 0;
+        dedup_flag[pid_cur][i] = false;
     } 
     struct waitThread *waitThread = (struct waitThread *)kmalloc(sizeof(struct waitThread), GFP_KERNEL);
 
@@ -65,6 +69,8 @@ int dedup_open(struct inode *inode, struct file *filp)
     waitThread->fault_addr = 0;
     waitThread->last_fault_addr = 0;
     waitThread->last_page = 0;
+    waitThread->pid_idx = pid_cur;
+    pid_cur++;
     spin_lock_init(&waitThread->lock);
     INIT_LIST_HEAD(&waitThread->list);
     waitThread->devId = -1;
@@ -118,7 +124,7 @@ ssize_t dedup_read(struct file *filp, char __user *buf, size_t count, loff_t *f_
         info.fault_type = wThread->fault_type;
         
         if (count < sizeof(info)) return -EINVAL;
-        printk("demo_read: info.fault_addr=%lx base_addr=%lx info.pid=%d\n", info.fault_addr, info.fault_addr & DEDUP_PAGE_MASK, info.pid);
+        // printk("demo_read: info.fault_addr=%lx base_addr=%lx info.pid=%d\n", info.fault_addr, info.fault_addr & DEDUP_PAGE_MASK, info.pid);
         
         if (copy_to_user(buf, &info, sizeof(info))) {
             return -EFAULT;
@@ -133,7 +139,7 @@ ssize_t dedup_write(struct file *filp, const char __user *buf, size_t count, lof
 {
     ssize_t retval = -ENOMEM;
     struct waitThread *wThread = (struct waitThread *)filp->private_data;
-    printk("demo_write: fault_addr=%lx base_addr=%lx pid=%d done\n", wThread->fault_addr, wThread->fault_addr & DEDUP_PAGE_MASK, current->tgid);
+    // printk("demo_write: fault_addr=%lx base_addr=%lx pid=%d done\n", wThread->fault_addr, wThread->fault_addr & DEDUP_PAGE_MASK, current->tgid);
     wThread->fault_addr = 0;
     retval = 0;
 
@@ -143,6 +149,7 @@ ssize_t dedup_write(struct file *filp, const char __user *buf, size_t count, lof
 void my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) {
     struct waitThread *wtThread;
     int wake_done = 0;
+    int pid = current->tgid;
     struct uvm_gpu_va_space_struct *gpu_va_space;
     unsigned long start_jiffies = 0;
 
@@ -162,33 +169,32 @@ void my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_
             // 通过计算流地址实现进程隔离
             if (user_channel->instance_ptr.addr.address == buffer_entry->instance_ptr.address) {
                 unsigned long current_page = buffer_entry->fault_address & DEDUP_PAGE_MASK;
-                
                 //4KB上报去重
                 if (current_page == wtThread->last_page) {
                     uvm_va_space_up_read(wtThread->va_space);
-                    usleep_range(10, 100); 
+                    // usleep_range(5, 10); 
                     // printk("gsh2 handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
                     goto out;  
                 }
                 
                 start_jiffies = jiffies;
                 while (wtThread->fault_addr != 0) {
-                    if (jiffies_to_msecs(jiffies - start_jiffies) > 5000) {
+                    if (jiffies_to_msecs(jiffies - start_jiffies) > 3000) {
                         printk("WARNING: dedup_dev handle fault timeout, addr: %lx\n", wtThread->fault_addr);
                         uvm_va_space_up_read(wtThread->va_space);
                         printk("gsh3 handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
                         goto out;
                     }
-                    usleep_range(10, 100);
+                    usleep_range(1, 5);
                 }
                 int i;
-                for(i = 0; i < dedup_cur; i++) {
-                    if(dedup_page[i] == current_page) {
-                        if (dedup_flag[i] == true) {
+                for(i = 0; i < dedup_cur[wtThread->pid_idx]; i++) {
+                    if(dedup_page[wtThread->pid_idx][i] == current_page) {
+                        if (dedup_flag[wtThread->pid_idx][i] == true) {
                             uvm_va_space_up_read(wtThread->va_space);
                             goto out;
                         } else {
-                            dedup_flag[i] = true;
+                            dedup_flag[wtThread->pid_idx][i] = true;
                             break;
                         }
                     }
@@ -222,11 +228,11 @@ wake_done:
         if (wtThread->fault_addr == 0) {
             break;
         }
-        if (jiffies_to_msecs(jiffies - start_jiffies) > 5000) {
+        if (jiffies_to_msecs(jiffies - start_jiffies) > 3000) {
             printk("WARNING: dedup_dev handle fault timeout, addr: 0x%lx\n", wtThread->fault_addr);
             break;
         }
-        usleep_range(10, 100);
+        usleep_range(1, 5);
     }
     return;
 
@@ -307,14 +313,29 @@ int check_get_file_private(const char *devname, unsigned long arg, struct file *
 }
 
 void update_pagefault(unsigned long fault_addr) {
+    // 获取pid
+    int pid = current->tgid;
+    int pid_idx = -1;
     int i;
-    for(i = 0; i < dedup_cur; i++) {
-        if(dedup_page[i] == fault_addr) {
-            dedup_flag[i] = false;
+    for(i = 0; i < pid_cur; i++) {
+        if(pids[i] == pid) {
+            pid_idx = i;
+            break;
+        }
+    }
+
+    for(i = 0; i < dedup_cur[pid_idx]; i++) {
+        if(dedup_page[pid_idx][i] == fault_addr) {
+            dedup_flag[pid_idx][i] = false;
             return;
         }
     }
-    dedup_page[dedup_cur++] = fault_addr;
+    if (dedup_cur[pid_idx] >= BUFFER_SIZE) {
+        printk("ERROR: dedup_cur >= BUFFER_SIZE\n");
+    }
+    dedup_page[pid_idx][dedup_cur[pid_idx]++] = fault_addr;
+    // printk("update page fault: fault_addr=%lx, pid=%d\n", fault_addr, current->tgid);
+    
 }
 
 long dedup_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {

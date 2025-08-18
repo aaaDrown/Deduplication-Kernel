@@ -17,6 +17,7 @@
 #endif
 
 #define BUFFER_SIZE 1024
+#define PROCESS_NUM 12
 #define DEMO_MAJOR 224
 #define DEMO_MINOR 0
 #define CMD_START_USERFAULT _IOW('L', 1, unsigned long)
@@ -24,9 +25,12 @@
 #define CMD_FREE_ADDR _IOW('L', 3, unsigned long)
 #define CMD_UPDATE_PAGEFAULT _IOW('L', 4, unsigned long)
 
-unsigned long dedup_page[BUFFER_SIZE];
-bool dedup_flag[BUFFER_SIZE];
-int dedup_cur;
+int pid_cur = 0;
+int pids[PROCESS_NUM];
+int dedup_cur[PROCESS_NUM];
+unsigned long dedup_page[PROCESS_NUM][BUFFER_SIZE];
+bool dedup_flag[PROCESS_NUM][BUFFER_SIZE];
+
 struct dedup_dev {
     struct cdev cdev;
 };
