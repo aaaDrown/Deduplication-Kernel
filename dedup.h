@@ -16,8 +16,8 @@
 #define PDEBUG(fmt, args...)
 #endif
 
-#define BUFFER_SIZE 1024
-#define PROCESS_NUM 12
+#define BUFFER_SIZE 20000
+#define PROCESS_NUM 32
 #define DEMO_MAJOR 224
 #define DEMO_MINOR 0
 #define CMD_START_USERFAULT _IOW('L', 1, unsigned long)
