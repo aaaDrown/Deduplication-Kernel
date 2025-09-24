@@ -21,12 +21,15 @@
 MODULE_AUTHOR("Sunny");
 MODULE_LICENSE("Dual BSD/GPL");
 
-#define MATCH_NV_VERSION 525
+#include "nvidia-uvm/uvm_common.h"
+#include "nvidia-uvm/uvm_global.h"
+
+#define MATCH_NV_VERSION 570
 #define DEDUP_PAGE_MASK (~((1UL << 21) - 1)) 
 
 struct dedup_dev *demo_devices;
-
-void (*ori_parse_entry)(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) = NULL;
+// uvm_global_t g_uvm_global;
+unsigned int (*ori_parse_entry)(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) = NULL;
 
 struct orion_gpu_info {
     uvm_fault_buffer_hal_t *fault_buffer_hal;
@@ -91,7 +94,7 @@ int dedup_release(struct inode *inode, struct file *filp)
     if (dev_id >= 0) {
         g_gpu_info.open_cnt--;
         if (g_gpu_info.open_cnt == 0 && g_gpu_info.fault_buffer_hal) {
-            g_gpu_info.fault_buffer_hal->parse_entry = ori_parse_entry;
+            g_gpu_info.fault_buffer_hal->parse_replayable_entry = ori_parse_entry;
             g_gpu_info.fault_buffer_hal = NULL;
         }
     }
@@ -144,7 +147,7 @@ ssize_t dedup_write(struct file *filp, const char __user *buf, size_t count, lof
     return retval;
 }
 
-void my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) {
+unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) {
     struct waitThread *wtThread;
     int wake_done = 0;
     int pid = current->tgid;
@@ -155,7 +158,9 @@ void my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_
     spin_lock(&fault_lock);
     list_for_each_entry(wtThread, &wait_list, list) {
         struct uvm_user_channel_struct *user_channel;
-        gpu_va_space = wtThread->va_space->gpu_va_spaces[uvm_id_gpu_index(parent_gpu->id)];
+        uvm_gpu_id_t gpu_id_temp;
+        gpu_id_temp.val = parent_gpu->id.val;
+        gpu_va_space = wtThread->va_space->gpu_va_spaces[uvm_id_gpu_index(gpu_id_temp)];
         if (gpu_va_space == NULL || uvm_gpu_va_space_state(gpu_va_space) != UVM_GPU_VA_SPACE_STATE_ACTIVE || atomic_read(&gpu_va_space->va_space->user_channels_stopped)) {
             if (buffer_entry->fault_address != 0)
                 printk("G1:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
@@ -181,7 +186,8 @@ void my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_
                         }
                     }
                 }
-
+                
+                printk("GSH:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
                 start_jiffies = jiffies;
                 while (wtThread->fault_addr != 0) {
                     if (jiffies_to_msecs(jiffies - start_jiffies) > 3000) {
@@ -223,14 +229,63 @@ wake_done:
         }
         usleep_range(1, 5);
     }
-    return;
+    return 0;
 
 out:
     spin_unlock(&fault_lock);
-    return;
+    return 0;
 }
 
-int register_handler(unsigned long uptr, unsigned long arg, void *wtThread_ptr) {
+void print_uvm_va_space_info(struct uvm_va_space_struct *va_space)
+{
+    if (!va_space) {
+        printk("UVM VA Space: NULL pointer\n");
+        return;
+    }
+
+    printk("=== UVM VA Space Information ===\n");
+    
+    // 基本注册信息
+    printk("Registered GPUs count: %d\n", 
+           uvm_processor_mask_get_count(&va_space->registered_gpus));
+    printk("Faultable processors count: %d\n",
+           uvm_processor_mask_get_count(&va_space->faultable_processors));
+    printk("Non-faultable processors count: %d\n",
+           uvm_processor_mask_get_count(&va_space->non_faultable_processors));
+    
+    // GPU VA空间信息
+    printk("GPU VA spaces registered: %d\n",
+           uvm_processor_mask_get_count(&va_space->registered_gpu_va_spaces));
+    printk("Non-faultable GPU VA spaces: %u\n",
+           va_space->num_non_faultable_gpu_va_spaces);
+    
+    // 锁定状态
+    printk("User channels stopped: %d\n", 
+           atomic_read(&va_space->user_channels_stopped));
+    printk("New registrations disallowed: %d\n",
+           va_space->disallow_new_registers);
+    
+    printk("Address space mapping: %px\n", va_space->mapping);
+    
+    // 原子操作支持
+    printk("System-wide atomics enabled processors: %d\n",
+           uvm_processor_mask_get_count(&va_space->system_wide_atomics_enabled_processors));
+    
+    // 访问计数器
+    printk("Access counters enabled processors: %d\n",
+           uvm_parent_processor_mask_get_count(&va_space->access_counters_enabled_processors));
+    
+    // 初始化标志
+    printk("Initialization flags: 0x%llx\n", va_space->initialization_flags);
+    
+    // 延迟释放信息
+    printk("Pending GPU VA space destructions: %d\n",
+           atomic_read(&va_space->gpu_va_space_deferred_free.num_pending));
+    
+    printk("=== End UVM VA Space Information ===\n");
+}
+
+int register_handler(unsigned long uptr, unsigned long arg, void *wtThread_ptr) { 
     int j;
     uvm_gpu_t *tmp_gpu;
     uvm_parent_gpu_t *parent_gpu = NULL;
@@ -238,19 +293,20 @@ int register_handler(unsigned long uptr, unsigned long arg, void *wtThread_ptr) 
     struct waitThread *wtThread = (struct waitThread *)wtThread_ptr;
     int ret = 0;
     int gpu_id = 0;
-
     va_space = (uvm_va_space_t *)uptr;
+    print_uvm_va_space_info(va_space);
+    
     for (j = 0; j < UVM_ID_MAX_GPUS; j++) {
-        tmp_gpu = va_space->registered_gpus_table[j];
-        if (!tmp_gpu) continue;
-        if (*(unsigned long *)&tmp_gpu->parent->uuid != arg)
+        tmp_gpu = va_space->gpu_va_spaces[j]->gpu;
+        if (!tmp_gpu || *(unsigned long *)&tmp_gpu->parent->uuid != arg) {
             continue;
-
+        }
         spin_lock(&fault_lock);
         parent_gpu = tmp_gpu->parent;
-        gpu_id = uvm_id_gpu_index(parent_gpu->id);
+        uvm_gpu_id_t gpu_id_temp;
+        gpu_id_temp.val = parent_gpu->id.val;
+        gpu_id = uvm_id_gpu_index(gpu_id_temp);
         g_gpu_info.open_cnt++;
-
         if (g_gpu_info.fault_buffer_hal != NULL && g_gpu_info.fault_buffer_hal != parent_gpu->fault_buffer_hal) {
             printk("ERROR, in register_handler, hal is bad value");
             spin_unlock(&fault_lock);
@@ -259,12 +315,10 @@ int register_handler(unsigned long uptr, unsigned long arg, void *wtThread_ptr) 
         } else if (g_gpu_info.fault_buffer_hal == NULL) {
             g_gpu_info.fault_buffer_hal = parent_gpu->fault_buffer_hal;
         }
-
-        if (parent_gpu->fault_buffer_hal->parse_entry != my_parse_entry) {
-            ori_parse_entry = parent_gpu->fault_buffer_hal->parse_entry;
-            parent_gpu->fault_buffer_hal->parse_entry = my_parse_entry;
+        if (parent_gpu->fault_buffer_hal->parse_replayable_entry != my_parse_entry) {
+            ori_parse_entry = parent_gpu->fault_buffer_hal->parse_replayable_entry;
+            parent_gpu->fault_buffer_hal->parse_replayable_entry = my_parse_entry;
         }
-
         wtThread->va_space = va_space;
         wtThread->devId = gpu_id;
         list_add_tail(&wtThread->list, &wait_list);
@@ -272,6 +326,7 @@ int register_handler(unsigned long uptr, unsigned long arg, void *wtThread_ptr) 
         printk("dedup:register handler success\n");
         break;
     }
+
 out:
     return ret;
 }
@@ -281,25 +336,26 @@ int check_get_file_private(const char *devname, unsigned long arg, struct file *
     struct file *tmp_filp = NULL;
     struct files_struct *files = NULL;
     int ret = 0;
-
     files = current->files;
     spin_lock(&files->file_lock);
-
     for (i = 0; i < NR_OPEN_DEFAULT; i++) {
         tmp_filp = fcheck_files(files, i);
-
         if (tmp_filp && tmp_filp->f_path.dentry && tmp_filp->f_path.dentry->d_iname) {
             if (!strcmp(tmp_filp->f_path.dentry->d_iname, devname)) {
                 unsigned long uptr = atomic_long_read_acquire((atomic_long_t *)&(tmp_filp->private_data));
+                uptr &= ~UVM_FD_TYPE_MASK;
+                printk("Found device file: %s\n", devname);
+                printk("File private_data: %lu\n", uptr);
+                printk("File pointer: %px\n", tmp_filp);
                 ret = register_handler(uptr, arg, filp->private_data);
                 break;
             }
         }
     }
-
     spin_unlock(&files->file_lock);
     return ret;
 }
+
 
 void update_pagefault(unsigned long fault_addr) {
     // 获取pid
