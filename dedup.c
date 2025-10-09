@@ -21,14 +21,13 @@
 MODULE_AUTHOR("Sunny");
 MODULE_LICENSE("Dual BSD/GPL");
 
-#include "nvidia-uvm/uvm_common.h"
-#include "nvidia-uvm/uvm_global.h"
-
 #define MATCH_NV_VERSION 570
 #define DEDUP_PAGE_MASK (~((1UL << 21) - 1)) 
 
+static int dead_flag = 0;
+int cnt = 0;
 struct dedup_dev *demo_devices;
-// uvm_global_t g_uvm_global;
+extern struct uvm_va_space_struct *g_shared_va_space;
 unsigned int (*ori_parse_entry)(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) = NULL;
 
 struct orion_gpu_info {
@@ -54,6 +53,31 @@ struct waitThread {
     int pid_idx;
 };
 
+void update_pagefault(unsigned long fault_addr) {
+    // 获取pid
+    int pid = current->tgid;
+    int pid_idx = -1;
+    int i;
+    for(i = 0; i < pid_cur; i++) {
+        if(pids[i] == pid) {
+            pid_idx = i;
+            break;
+        }
+    }
+
+    for(i = 0; i < dedup_cur[pid_idx]; i++) {
+        if(dedup_page[pid_idx][i] == fault_addr) {
+            dedup_flag[pid_idx][i] = false;
+            return;
+        }
+    }
+    if (dedup_cur[pid_idx] >= BUFFER_SIZE) {
+        printk("ERROR: dedup_cur >= BUFFER_SIZE\n");
+    }
+    dedup_page[pid_idx][dedup_cur[pid_idx]++] = fault_addr;
+    //printk("update page fault: fault_addr=%lx, pid=%d\n", fault_addr, current->tgid); 
+}
+
 int dedup_open(struct inode *inode, struct file *filp)
 {
     //TODO dedup_release解决槽位被用完的问题
@@ -76,7 +100,7 @@ int dedup_open(struct inode *inode, struct file *filp)
     INIT_LIST_HEAD(&waitThread->list);
     waitThread->devId = -1;
     filp->private_data = waitThread;
-    printk("demo_open successfully, filp:%lx private:%lx\n", (unsigned long)filp, (unsigned long)filp->private_data);
+    printk("demo_open successfully, filp=%lx private=%lx, pid=%d\n", (unsigned long)filp, (unsigned long)filp->private_data, current->tgid);
     return 0;
 }
 
@@ -106,7 +130,7 @@ int dedup_release(struct inode *inode, struct file *filp)
         filp->private_data = NULL;
     }
     spin_unlock(&fault_lock);
-    printk("demo_release, filp:%lx, private:%lx\n", (unsigned long)filp, (unsigned long)filp->private_data);
+    printk("demo_release, filp=%lx, private=%lx, pid=%d\n", (unsigned long)filp, (unsigned long)filp->private_data, current->tgid);
     return 0;
 }
 
@@ -117,7 +141,7 @@ ssize_t dedup_read(struct file *filp, char __user *buf, size_t count, loff_t *f_
     
     wait_event_interruptible_timeout(wThread->wait_queue, 
                                     wThread->fault_addr, 
-                                    msecs_to_jiffies(10000));
+                                    msecs_to_jiffies(3000));
     
     if (wThread->fault_addr) {
         info.fault_addr = wThread->fault_addr;
@@ -125,7 +149,7 @@ ssize_t dedup_read(struct file *filp, char __user *buf, size_t count, loff_t *f_
         info.fault_type = wThread->fault_type;
         
         if (count < sizeof(info)) return -EINVAL;
-        // printk("demo_read: info.fault_addr=%lx base_addr=%lx info.pid=%d\n", info.fault_addr, info.fault_addr & DEDUP_PAGE_MASK, info.pid);
+        printk("demo_read: info.fault_addr=%lx base_addr=%lx info.pid=%d\n", info.fault_addr, info.fault_addr & DEDUP_PAGE_MASK, info.pid);
         
         if (copy_to_user(buf, &info, sizeof(info))) {
             return -EFAULT;
@@ -140,7 +164,7 @@ ssize_t dedup_write(struct file *filp, const char __user *buf, size_t count, lof
 {
     ssize_t retval = -ENOMEM;
     struct waitThread *wThread = (struct waitThread *)filp->private_data;
-    // printk("demo_write: fault_addr=%lx base_addr=%lx pid=%d done\n", wThread->fault_addr, wThread->fault_addr & DEDUP_PAGE_MASK, current->tgid);
+    printk("demo_write: fault_addr=%lx base_addr=%lx pid=%d done\n", wThread->fault_addr, wThread->fault_addr & DEDUP_PAGE_MASK, current->tgid);
     wThread->fault_addr = 0;
     retval = 0;
 
@@ -155,6 +179,8 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
     unsigned long start_jiffies = 0;
 
     ori_parse_entry(parent_gpu, index, buffer_entry);
+    if (dead_flag == 1)
+        return 0;
     spin_lock(&fault_lock);
     list_for_each_entry(wtThread, &wait_list, list) {
         struct uvm_user_channel_struct *user_channel;
@@ -162,12 +188,15 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
         gpu_id_temp.val = parent_gpu->id.val;
         gpu_va_space = wtThread->va_space->gpu_va_spaces[uvm_id_gpu_index(gpu_id_temp)];
         if (gpu_va_space == NULL || uvm_gpu_va_space_state(gpu_va_space) != UVM_GPU_VA_SPACE_STATE_ACTIVE || atomic_read(&gpu_va_space->va_space->user_channels_stopped)) {
-            if (buffer_entry->fault_address != 0)
-                printk("G1:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
+            // if (buffer_entry->fault_address != 0)
+            //     printk("G1:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
             continue;
         }
 
-        uvm_va_space_down_read(wtThread->va_space);
+        // printk("G:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
+        // uvm_va_space_down_read(wtThread->va_space);
+        // printk("fault_address=%lx get lock\n", buffer_entry->fault_address);
+
         list_for_each_entry_reverse(user_channel, &gpu_va_space->registered_channels, list_node) {
             // 通过计算流地址实现进程隔离
             if (user_channel->instance_ptr.addr.address == buffer_entry->instance_ptr.address) {
@@ -178,7 +207,7 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
                 for(i = 0; i < dedup_cur[wtThread->pid_idx]; i++) {
                     if(dedup_page[wtThread->pid_idx][i] == current_page) {
                         if (dedup_flag[wtThread->pid_idx][i] == true) {
-                            uvm_va_space_up_read(wtThread->va_space);
+                            //uvm_va_space_up_read(wtThread->va_space);
                             goto out;
                         } else {
                             dedup_flag[wtThread->pid_idx][i] = true;
@@ -187,44 +216,49 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
                     }
                 }
                 
-                printk("GSH:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
+                //printk("GSH:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
+                cnt++;
                 start_jiffies = jiffies;
                 while (wtThread->fault_addr != 0) {
                     if (jiffies_to_msecs(jiffies - start_jiffies) > 3000) {
                         printk("WARNING: dedup_dev handle fault timeout, addr: %lx\n", wtThread->fault_addr);
-                        uvm_va_space_up_read(wtThread->va_space);
+                        //uvm_va_space_up_read(wtThread->va_space);
                         printk("G3:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
                         goto out;
                     }
                     usleep_range(1, 5);
                 }
 
-
                 wtThread->fault_addr = buffer_entry->fault_address;
                 wtThread->fault_type = buffer_entry->fault_type;
 
                 wake_done = 1;
-                uvm_va_space_up_read(wtThread->va_space);
+                
+                //uvm_va_space_up_read(wtThread->va_space);
                 spin_unlock(&fault_lock);
                 wake_up_interruptible(&wtThread->wait_queue);
                 goto wake_done;
             }
         }
-        uvm_va_space_up_read(wtThread->va_space);
+        //uvm_va_space_up_read(wtThread->va_space);
     }
     if (!wake_done) {
         printk("WARNING: dedup_dev cannot find gpu, addr: 0x%lx\n", wtThread->fault_addr);
+        dead_flag = 1;
         goto out;
     }
 
 wake_done:
     start_jiffies = jiffies;
+    // printk("come to wake_done\n");
     while(1) {
         if (wtThread->fault_addr == 0) {
             break;
         }
         if (jiffies_to_msecs(jiffies - start_jiffies) > 3000) {
             printk("WARNING: dedup_dev handle fault timeout, addr: 0x%lx\n", wtThread->fault_addr);
+            dead_flag = 1;
+	    dump_stack();
             break;
         }
         usleep_range(1, 5);
@@ -238,6 +272,7 @@ out:
 
 void print_uvm_va_space_info(struct uvm_va_space_struct *va_space)
 {
+    printk("va_space=%lx\n", g_shared_va_space);
     if (!va_space) {
         printk("UVM VA Space: NULL pointer\n");
         return;
@@ -250,14 +285,10 @@ void print_uvm_va_space_info(struct uvm_va_space_struct *va_space)
            uvm_processor_mask_get_count(&va_space->registered_gpus));
     printk("Faultable processors count: %d\n",
            uvm_processor_mask_get_count(&va_space->faultable_processors));
-    printk("Non-faultable processors count: %d\n",
-           uvm_processor_mask_get_count(&va_space->non_faultable_processors));
     
     // GPU VA空间信息
     printk("GPU VA spaces registered: %d\n",
            uvm_processor_mask_get_count(&va_space->registered_gpu_va_spaces));
-    printk("Non-faultable GPU VA spaces: %u\n",
-           va_space->num_non_faultable_gpu_va_spaces);
     
     // 锁定状态
     printk("User channels stopped: %d\n", 
@@ -270,10 +301,6 @@ void print_uvm_va_space_info(struct uvm_va_space_struct *va_space)
     // 原子操作支持
     printk("System-wide atomics enabled processors: %d\n",
            uvm_processor_mask_get_count(&va_space->system_wide_atomics_enabled_processors));
-    
-    // 访问计数器
-    printk("Access counters enabled processors: %d\n",
-           uvm_parent_processor_mask_get_count(&va_space->access_counters_enabled_processors));
     
     // 初始化标志
     printk("Initialization flags: 0x%llx\n", va_space->initialization_flags);
@@ -293,10 +320,16 @@ int register_handler(unsigned long uptr, unsigned long arg, void *wtThread_ptr) 
     struct waitThread *wtThread = (struct waitThread *)wtThread_ptr;
     int ret = 0;
     int gpu_id = 0;
-    va_space = (uvm_va_space_t *)uptr;
+    va_space = g_shared_va_space;
+    // va_space = (uvm_va_space_t *)uptr;
     print_uvm_va_space_info(va_space);
-    
+    if (va_space == NULL) return 0;
+
     for (j = 0; j < UVM_ID_MAX_GPUS; j++) {
+        if (va_space->gpu_va_spaces[j] == NULL) {
+            printk("va_space->gpu_va_spaces[%d] is null!\n", j);
+            continue;
+        }
         tmp_gpu = va_space->gpu_va_spaces[j]->gpu;
         if (!tmp_gpu || *(unsigned long *)&tmp_gpu->parent->uuid != arg) {
             continue;
@@ -326,7 +359,6 @@ int register_handler(unsigned long uptr, unsigned long arg, void *wtThread_ptr) 
         printk("dedup:register handler success\n");
         break;
     }
-
 out:
     return ret;
 }
@@ -354,33 +386,6 @@ int check_get_file_private(const char *devname, unsigned long arg, struct file *
     }
     spin_unlock(&files->file_lock);
     return ret;
-}
-
-
-void update_pagefault(unsigned long fault_addr) {
-    // 获取pid
-    int pid = current->tgid;
-    int pid_idx = -1;
-    int i;
-    for(i = 0; i < pid_cur; i++) {
-        if(pids[i] == pid) {
-            pid_idx = i;
-            break;
-        }
-    }
-
-    for(i = 0; i < dedup_cur[pid_idx]; i++) {
-        if(dedup_page[pid_idx][i] == fault_addr) {
-            dedup_flag[pid_idx][i] = false;
-            return;
-        }
-    }
-    if (dedup_cur[pid_idx] >= BUFFER_SIZE) {
-        printk("ERROR: dedup_cur >= BUFFER_SIZE\n");
-    }
-    dedup_page[pid_idx][dedup_cur[pid_idx]++] = fault_addr;
-    // printk("update page fault: fault_addr=%lx, pid=%d\n", fault_addr, current->tgid);
-    
 }
 
 long dedup_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
