@@ -24,7 +24,6 @@ MODULE_LICENSE("Dual BSD/GPL");
 #define MATCH_NV_VERSION 570
 #define DEDUP_PAGE_MASK (~((1UL << 21) - 1)) 
 
-static int dead_flag = 0;
 int cnt = 0;
 struct dedup_dev *demo_devices;
 extern struct uvm_va_space_struct *g_shared_va_space;
@@ -149,7 +148,7 @@ ssize_t dedup_read(struct file *filp, char __user *buf, size_t count, loff_t *f_
         info.fault_type = wThread->fault_type;
         
         if (count < sizeof(info)) return -EINVAL;
-        printk("demo_read: info.fault_addr=%lx base_addr=%lx info.pid=%d\n", info.fault_addr, info.fault_addr & DEDUP_PAGE_MASK, info.pid);
+        printk("demo_read: info.fault_addr=%lx info.fault_type=%d base_addr=%lx info.pid=%d\n", info.fault_addr, info.fault_type, info.fault_addr & DEDUP_PAGE_MASK, info.pid, info.fault_type);
         
         if (copy_to_user(buf, &info, sizeof(info))) {
             return -EFAULT;
@@ -171,6 +170,7 @@ ssize_t dedup_write(struct file *filp, const char __user *buf, size_t count, lof
     return retval;
 }
 
+static unsigned long last_page = 0;
 unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) {
     struct waitThread *wtThread;
     int wake_done = 0;
@@ -179,8 +179,7 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
     unsigned long start_jiffies = 0;
 
     ori_parse_entry(parent_gpu, index, buffer_entry);
-    if (dead_flag == 1)
-        return 0;
+
     spin_lock(&fault_lock);
     list_for_each_entry(wtThread, &wait_list, list) {
         struct uvm_user_channel_struct *user_channel;
@@ -194,20 +193,21 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
         }
 
         // printk("G:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
-        // uvm_va_space_down_read(wtThread->va_space);
-        // printk("fault_address=%lx get lock\n", buffer_entry->fault_address);
 
         list_for_each_entry_reverse(user_channel, &gpu_va_space->registered_channels, list_node) {
             // 通过计算流地址实现进程隔离
             if (user_channel->instance_ptr.addr.address == buffer_entry->instance_ptr.address) {
                 unsigned long current_page = buffer_entry->fault_address & DEDUP_PAGE_MASK;
+                if (last_page == current_page)
+                    goto out;
+                if (last_page == 0 && buffer_entry->fault_type == 0)
+                    last_page = current_page;
+                
                 //4KB上报去重
-
                 int i;
                 for(i = 0; i < dedup_cur[wtThread->pid_idx]; i++) {
                     if(dedup_page[wtThread->pid_idx][i] == current_page) {
                         if (dedup_flag[wtThread->pid_idx][i] == true) {
-                            //uvm_va_space_up_read(wtThread->va_space);
                             goto out;
                         } else {
                             dedup_flag[wtThread->pid_idx][i] = true;
@@ -222,7 +222,6 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
                 while (wtThread->fault_addr != 0) {
                     if (jiffies_to_msecs(jiffies - start_jiffies) > 3000) {
                         printk("WARNING: dedup_dev handle fault timeout, addr: %lx\n", wtThread->fault_addr);
-                        //uvm_va_space_up_read(wtThread->va_space);
                         printk("G3:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
                         goto out;
                     }
@@ -234,31 +233,26 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
 
                 wake_done = 1;
                 
-                //uvm_va_space_up_read(wtThread->va_space);
                 spin_unlock(&fault_lock);
                 wake_up_interruptible(&wtThread->wait_queue);
                 goto wake_done;
             }
         }
-        //uvm_va_space_up_read(wtThread->va_space);
     }
     if (!wake_done) {
-        printk("WARNING: dedup_dev cannot find gpu, addr: 0x%lx\n", wtThread->fault_addr);
-        dead_flag = 1;
+        printk("WARNING: dedup_dev cannot find gpu, addr=0x%lx, pid=%d\n", wtThread->fault_addr, current->tgid);
         goto out;
     }
 
 wake_done:
     start_jiffies = jiffies;
-    // printk("come to wake_done\n");
     while(1) {
         if (wtThread->fault_addr == 0) {
             break;
         }
-        if (jiffies_to_msecs(jiffies - start_jiffies) > 3000) {
-            printk("WARNING: dedup_dev handle fault timeout, addr: 0x%lx\n", wtThread->fault_addr);
-            dead_flag = 1;
-	    dump_stack();
+        if (jiffies_to_msecs(jiffies - start_jiffies) > 5000) {
+            printk("WARNING: dedup_dev handle fault timeout, addr=0x%lx, pid=\n", wtThread->fault_addr, current->tgid);
+	        // dump_stack();
             break;
         }
         usleep_range(1, 5);
@@ -322,7 +316,7 @@ int register_handler(unsigned long uptr, unsigned long arg, void *wtThread_ptr) 
     int gpu_id = 0;
     va_space = g_shared_va_space;
     // va_space = (uvm_va_space_t *)uptr;
-    print_uvm_va_space_info(va_space);
+    // print_uvm_va_space_info(va_space);
     if (va_space == NULL) return 0;
 
     for (j = 0; j < UVM_ID_MAX_GPUS; j++) {
@@ -376,9 +370,9 @@ int check_get_file_private(const char *devname, unsigned long arg, struct file *
             if (!strcmp(tmp_filp->f_path.dentry->d_iname, devname)) {
                 unsigned long uptr = atomic_long_read_acquire((atomic_long_t *)&(tmp_filp->private_data));
                 uptr &= ~UVM_FD_TYPE_MASK;
-                printk("Found device file: %s\n", devname);
-                printk("File private_data: %lu\n", uptr);
-                printk("File pointer: %px\n", tmp_filp);
+                // printk("Found device file: %s\n", devname);
+                // printk("File private_data: %lu\n", uptr);
+                // printk("File pointer: %px\n", tmp_filp);
                 ret = register_handler(uptr, arg, filp->private_data);
                 break;
             }

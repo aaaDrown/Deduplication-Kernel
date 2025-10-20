@@ -16,7 +16,7 @@
 #define PDEBUG(fmt, args...)
 #endif
 
-#define BUFFER_SIZE 20000
+#define BUFFER_SIZE 20480
 #define PROCESS_NUM 32
 #define DEMO_MAJOR 224
 #define DEMO_MINOR 0
