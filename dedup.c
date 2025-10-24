@@ -170,7 +170,6 @@ ssize_t dedup_write(struct file *filp, const char __user *buf, size_t count, lof
     return retval;
 }
 
-static unsigned long last_page = 0;
 unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) {
     struct waitThread *wtThread;
     int wake_done = 0;
@@ -187,8 +186,6 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
         gpu_id_temp.val = parent_gpu->id.val;
         gpu_va_space = wtThread->va_space->gpu_va_spaces[uvm_id_gpu_index(gpu_id_temp)];
         if (gpu_va_space == NULL || uvm_gpu_va_space_state(gpu_va_space) != UVM_GPU_VA_SPACE_STATE_ACTIVE || atomic_read(&gpu_va_space->va_space->user_channels_stopped)) {
-            // if (buffer_entry->fault_address != 0)
-            //     printk("G1:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
             continue;
         }
 
@@ -198,11 +195,6 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
             // 通过计算流地址实现进程隔离
             if (user_channel->instance_ptr.addr.address == buffer_entry->instance_ptr.address) {
                 unsigned long current_page = buffer_entry->fault_address & DEDUP_PAGE_MASK;
-                if (last_page == current_page)
-                    goto out;
-                if (last_page == 0 && buffer_entry->fault_type == 0)
-                    last_page = current_page;
-                
                 //4KB上报去重
                 int i;
                 for(i = 0; i < dedup_cur[wtThread->pid_idx]; i++) {
@@ -220,12 +212,12 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
                 cnt++;
                 start_jiffies = jiffies;
                 while (wtThread->fault_addr != 0) {
-                    if (jiffies_to_msecs(jiffies - start_jiffies) > 3000) {
+                    if (jiffies_to_msecs(jiffies - start_jiffies) > 5000) {
                         printk("WARNING: dedup_dev handle fault timeout, addr: %lx\n", wtThread->fault_addr);
                         printk("G3:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
                         goto out;
                     }
-                    usleep_range(1, 5);
+                    usleep_range(5, 20);
                 }
 
                 wtThread->fault_addr = buffer_entry->fault_address;
@@ -255,7 +247,7 @@ wake_done:
 	        // dump_stack();
             break;
         }
-        usleep_range(1, 5);
+        usleep_range(5, 20);
     }
     return 0;
 
