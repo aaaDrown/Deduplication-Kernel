@@ -24,7 +24,6 @@ MODULE_LICENSE("Dual BSD/GPL");
 #define MATCH_NV_VERSION 570
 #define DEDUP_PAGE_MASK (~((1UL << 21) - 1)) 
 
-int cnt = 0;
 struct dedup_dev *demo_devices;
 extern struct uvm_va_space_struct *g_shared_va_space;
 unsigned int (*ori_parse_entry)(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault_buffer_entry_t *buffer_entry) = NULL;
@@ -52,11 +51,11 @@ struct waitThread {
     int pid_idx;
 };
 
-void update_pagefault(unsigned long fault_addr) {
+void update_pagefault(unsigned long fault_addr, int fault_type, int num_pages) {
     // 获取pid
     int pid = current->tgid;
     int pid_idx = -1;
-    int i;
+    int i,j;
     for(i = 0; i < pid_cur; i++) {
         if(pids[i] == pid) {
             pid_idx = i;
@@ -64,16 +63,32 @@ void update_pagefault(unsigned long fault_addr) {
         }
     }
 
-    for(i = 0; i < dedup_cur[pid_idx]; i++) {
-        if(dedup_page[pid_idx][i] == fault_addr) {
-            dedup_flag[pid_idx][i] = false;
-            return;
+    if (fault_type == 0) {
+        for (j = 0; j < num_pages; j++) {
+            unsigned long page_addr = fault_addr + j * PAGE_SIZE;
+            for(i = 0; i < alloc_cur[pid_idx]; i++) {
+                if(alloc_page[pid_idx][i] == page_addr) {
+                    alloc_flag[pid_idx][i] = false;
+                    return;
+                }
+            }
+            if (alloc_cur[pid_idx] >= BUFFER_SIZE) {
+                printk("ERROR: alloc_cur >= BUFFER_SIZE\n");
+            }
+            alloc_page[pid_idx][alloc_cur[pid_idx]++] = page_addr; 
         }
+    } else if (fault_type == 3) {
+        for(i = 0; i < dedup_cur[pid_idx]; i++) {
+            if(dedup_page[pid_idx][i] == fault_addr) {
+                dedup_flag[pid_idx][i] = false;
+                return;
+            }
+        }
+        if (dedup_cur[pid_idx] >= BUFFER_SIZE) {
+            printk("ERROR: dedup_cur >= BUFFER_SIZE\n");
+        }
+        dedup_page[pid_idx][dedup_cur[pid_idx]++] = fault_addr;
     }
-    if (dedup_cur[pid_idx] >= BUFFER_SIZE) {
-        printk("ERROR: dedup_cur >= BUFFER_SIZE\n");
-    }
-    dedup_page[pid_idx][dedup_cur[pid_idx]++] = fault_addr;
     //printk("update page fault: fault_addr=%lx, pid=%d\n", fault_addr, current->tgid); 
 }
 
@@ -84,9 +99,12 @@ int dedup_open(struct inode *inode, struct file *filp)
     int pid = current->tgid;
     pids[pid_cur] = pid;
     dedup_cur[pid_cur] = 0;
+    alloc_cur[pid_cur] = 0;
     for(i = 0; i < BUFFER_SIZE; i++) {
         dedup_page[pid_cur][i] = 0;
         dedup_flag[pid_cur][i] = false;
+        alloc_page[pid_cur][i] = 0;
+        alloc_flag[pid_cur][i] = false;
     } 
     struct waitThread *waitThread = (struct waitThread *)kmalloc(sizeof(struct waitThread), GFP_KERNEL);
 
@@ -197,19 +215,31 @@ unsigned int my_parse_entry(uvm_parent_gpu_t *parent_gpu, NvU32 index, uvm_fault
                 unsigned long current_page = buffer_entry->fault_address & DEDUP_PAGE_MASK;
                 //4KB上报去重
                 int i;
-                for(i = 0; i < dedup_cur[wtThread->pid_idx]; i++) {
-                    if(dedup_page[wtThread->pid_idx][i] == current_page) {
-                        if (dedup_flag[wtThread->pid_idx][i] == true) {
-                            goto out;
-                        } else {
-                            dedup_flag[wtThread->pid_idx][i] = true;
-                            break;
+                if (buffer_entry->fault_type == 0) {
+                    for(i = 0; i < alloc_cur[wtThread->pid_idx]; i++) {
+                        if(alloc_page[wtThread->pid_idx][i] == current_page) {
+                            if (alloc_flag[wtThread->pid_idx][i] == true) {
+                                goto out;
+                            } else {
+                                alloc_flag[wtThread->pid_idx][i] = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if (buffer_entry->fault_type == 3) {
+                    for(i = 0; i < dedup_cur[wtThread->pid_idx]; i++) {
+                        if(dedup_page[wtThread->pid_idx][i] == current_page) {
+                            if (dedup_flag[wtThread->pid_idx][i] == true) {
+                                goto out;
+                            } else {
+                                dedup_flag[wtThread->pid_idx][i] = true;
+                                break;
+                            }
                         }
                     }
                 }
                 
                 //printk("GSH:handling buffer_entry->fault_address=%lx  base_addr=%lx\n", buffer_entry->fault_address, buffer_entry->fault_address & DEDUP_PAGE_MASK);
-                cnt++;
                 start_jiffies = jiffies;
                 while (wtThread->fault_addr != 0) {
                     if (jiffies_to_msecs(jiffies - start_jiffies) > 5000) {
@@ -394,9 +424,14 @@ long dedup_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
         spin_unlock(&fault_lock);
         return 0;
     } else if (cmd == CMD_UPDATE_PAGEFAULT) {
-        update_pagefault(arg);
+        update_pagefault_args kargs;
+        if (copy_from_user(&kargs, (void __user *)arg, sizeof(kargs))) {
+            printk("error in copy_from_user\n");
+            return -EFAULT;
+        }
+        update_pagefault(kargs.page_addr, kargs.fault_type, kargs.num_pages);
         return 0;
-    }
+    } 
     printk("dedup_ioctl error\n");
     return -EFAULT;
 }

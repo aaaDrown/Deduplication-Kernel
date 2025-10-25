@@ -31,6 +31,10 @@ int dedup_cur[PROCESS_NUM];
 unsigned long dedup_page[PROCESS_NUM][BUFFER_SIZE];
 bool dedup_flag[PROCESS_NUM][BUFFER_SIZE];
 
+int alloc_cur[PROCESS_NUM];
+unsigned long alloc_page[PROCESS_NUM][BUFFER_SIZE];
+bool alloc_flag[PROCESS_NUM][BUFFER_SIZE];
+
 struct dedup_dev {
     struct cdev cdev;
 };
@@ -41,10 +45,11 @@ struct fault_info {
     int fault_type;
 };
 
-struct update_pagefault {
-    unsigned long fault_addr; // base
-    unsigned long uuid;
-};
+typedef struct update_pagefault_args {
+    unsigned long page_addr;  
+    int fault_type;   
+    int num_pages;   
+} update_pagefault_args;
 
 ssize_t dedup_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos);
 ssize_t dedup_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos);
